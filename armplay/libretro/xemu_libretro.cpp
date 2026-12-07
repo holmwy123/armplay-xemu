@@ -32,6 +32,7 @@
 #include <GLES3/gl3.h>
 #include <GLES2/gl2ext.h>
 
+#define VK_USE_PLATFORM_ANDROID_KHR 1
 #include <volk.h>
 
 #include "libretro.h"
