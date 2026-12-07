@@ -1,0 +1,27 @@
+/*
+ * ArmPlay xemu core: the part that talks to xemu's own C headers (its settings), called from xemu_libretro.cpp.
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#include "qemu/osdep.h"
+#include "xemu-settings.h"
+
+void armplay_xemu_settings(const char *toml, const char *mcpx, const char *flash, const char *hdd,
+                           const char *eeprom, const char *dvd, int surface_scale)
+{
+    xemu_settings_set_path(toml);
+    xemu_settings_load();
+    xemu_settings_set_string(&g_config.sys.files.bootrom_path, mcpx);
+    xemu_settings_set_string(&g_config.sys.files.flashrom_path, flash);
+    xemu_settings_set_string(&g_config.sys.files.hdd_path, hdd);
+    xemu_settings_set_string(&g_config.sys.files.eeprom_path, eeprom);
+    xemu_settings_set_string(&g_config.sys.files.dvd_path, dvd);
+    g_config.general.show_welcome = false;
+    g_config.general.skip_boot_anim = true;
+    g_config.display.renderer = CONFIG_DISPLAY_RENDERER_VULKAN;
+    g_config.display.quality.surface_scale = surface_scale < 1 ? 1 : surface_scale;
+}
+
+void armplay_xemu_settings_save(void)
+{
+    xemu_settings_save();
+}

@@ -33,3 +33,107 @@ if lib.exists():
     p.write_text(p.read_text() + '\nif(ARMPLAY_LIBRETRO AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/armplay_libretro/CMakeLists.txt")\n'
                  '  include("${CMAKE_CURRENT_LIST_DIR}/armplay_libretro/CMakeLists.txt")\nendif()\n')
     print('added armplay_libretro')
+
+if (ours / 'armplay' / 'libretro').exists():
+    # 3. SDL3 inside the core (there is no SDL Java side in ArmPlay, and a second .so wouldn't be found beside the core)
+    edit(f'{CPP}/CMakeLists.txt', 'set(SDL_SHARED ON CACHE BOOL "" FORCE)\nset(SDL_STATIC OFF CACHE BOOL "" FORCE)',
+         'set(SDL_SHARED OFF CACHE BOOL "" FORCE)\nset(SDL_STATIC ON CACHE BOOL "" FORCE)')
+
+    # 4. Display: no SDL window. The Vulkan renderer presents straight into the core's window (armplay_vulkan_*)
+    edit('ui/xemu.c', 'static void sdl2_display_very_early_init(DisplayOptions *o)\n{\n',
+         'static void sdl2_display_very_early_init(DisplayOptions *o)\n{\n'
+         '#ifdef ARMPLAY_LIBRETRO\n'
+         '    g_android_direct_vulkan = true;          /* ArmPlay: Vulkan into the libretro core\'s window, no SDL video */\n'
+         '    m_window = NULL;\n'
+         '    m_context = NULL;\n'
+         '    return;\n'
+         '#endif\n')
+    edit('ui/xemu.c', 'bool xemu_android_vulkan_create_surface(VkInstance instance,\n                                        VkSurfaceKHR *surface)\n{\n',
+         'bool xemu_android_vulkan_create_surface(VkInstance instance,\n                                        VkSurfaceKHR *surface)\n{\n'
+         '#ifdef ARMPLAY_LIBRETRO\n'
+         '    extern bool armplay_vulkan_create_surface(VkInstance instance, VkSurfaceKHR *surface);\n'
+         '    return armplay_vulkan_create_surface(instance, surface);\n'
+         '#endif\n')
+    edit('ui/xemu.c', 'void xemu_android_vulkan_get_drawable_size(int *width, int *height)\n{\n',
+         'void xemu_android_vulkan_get_drawable_size(int *width, int *height)\n{\n'
+         '#ifdef ARMPLAY_LIBRETRO\n'
+         '    extern void armplay_vulkan_drawable_size(int *width, int *height);\n'
+         '    armplay_vulkan_drawable_size(width, height);\n'
+         '    return;\n'
+         '#endif\n')
+
+    # 5. Controllers: the frontend's players instead of SDL gamepads (armplay_input_*), rumble back to it
+    edit('ui/xemu-input.c', 'void xemu_input_init(void)\n{\n',
+         'void xemu_input_init(void)\n{\n'
+         '#ifdef ARMPLAY_LIBRETRO\n'
+         '    {\n'
+         '        extern int armplay_input_players(void);\n'
+         '        for (int i = 0; i < 4; i++) {\n'
+         '            bound_drivers[i] = get_bound_driver(i);\n'
+         '        }\n'
+         '        for (int i = 0; i < armplay_input_players(); i++) {\n'
+         '            ControllerState *c = g_malloc0(sizeof(ControllerState));\n'
+         '            c->type = INPUT_DEVICE_SDL_KEYBOARD;          /* (filled by ArmPlay: xemu_input_update_controller) */\n'
+         '            c->name = "ArmPlay";\n'
+         '            c->bound = -1;\n'
+         '            c->lg.scaleX = 1.0f;\n'
+         '            c->lg.scaleY = 1.0f;\n'
+         '            QTAILQ_INSERT_TAIL(&available_controllers, c, entry);\n'
+         '            xemu_input_bind(i, c, 0);\n'
+         '        }\n'
+         '        return;\n'
+         '    }\n'
+         '#endif\n')
+    edit('ui/xemu-input.c', 'void xemu_input_update_controller(ControllerState *state)\n{\n',
+         'void xemu_input_update_controller(ControllerState *state)\n{\n'
+         '#ifdef ARMPLAY_LIBRETRO\n'
+         '    {\n'
+         '        extern void armplay_input_fill(int port, uint16_t *buttons, int16_t *axis);\n'
+         '        if (state->bound >= 0) {\n'
+         '            armplay_input_fill(state->bound, &state->gp.buttons, state->gp.axis);\n'
+         '        }\n'
+         '        state->last_input_updated_ts = qemu_clock_get_us(QEMU_CLOCK_REALTIME);\n'
+         '        return;\n'
+         '    }\n'
+         '#endif\n')
+    edit('ui/xemu-input.c', 'void xemu_input_update_rumble(ControllerState *state)\n{\n',
+         'void xemu_input_update_rumble(ControllerState *state)\n{\n'
+         '#ifdef ARMPLAY_LIBRETRO\n'
+         '    {\n'
+         '        extern void armplay_rumble(int port, uint16_t l, uint16_t r);\n'
+         '        if (state->bound >= 0) {\n'
+         '            armplay_rumble(state->bound, state->gp.rumble_l, state->gp.rumble_r);\n'
+         '        }\n'
+         '        return;\n'
+         '    }\n'
+         '#endif\n')
+
+    # 6. Sound: no SDL audio device. The frontend pulls it (armplay_apu_pull), as a device's callback would
+    edit('hw/xbox/mcpx/apu/apu.c', 'static void monitor_init(MCPXAPUState *d)\n{\n',
+         '#ifdef ARMPLAY_LIBRETRO\n'
+         'static MCPXAPUState *armplay_apu;\n'
+         'void armplay_apu_pull(uint8_t *buf, int bytes)\n'
+         '{\n'
+         '    if (armplay_apu) {\n'
+         '        monitor_sink_fill(armplay_apu, buf, bytes);\n'
+         '    } else {\n'
+         '        memset(buf, 0, bytes);\n'
+         '    }\n'
+         '}\n'
+         '#endif\n\n'
+         'static void monitor_init(MCPXAPUState *d)\n{\n')
+    edit('hw/xbox/mcpx/apu/apu.c', '    if (!SDL_Init(SDL_INIT_AUDIO))  {\n',
+         '#ifdef ARMPLAY_LIBRETRO\n'
+         '    {\n'
+         '        int frame_bytes = sizeof(d->monitor.frame_buf);\n'
+         '        int drain_bytes = MAX(800 * 4, frame_bytes);          /* one 60 Hz frame of 48 kHz stereo */\n'
+         '        int max_high = MAX(fifo_capacity_bytes - frame_bytes, frame_bytes);\n'
+         '        d->monitor.fifo_capacity_bytes = fifo_capacity_bytes;\n'
+         '        d->monitor.device_buffer_bytes = 800 * 4;\n'
+         '        d->monitor.queued_bytes_high = MIN(3 * drain_bytes, max_high);\n'
+         '        d->monitor.queued_bytes_low = MIN(drain_bytes, d->monitor.queued_bytes_high);\n'
+         '        armplay_apu = d;\n'
+         '        return;\n'
+         '    }\n'
+         '#endif\n'
+         '    if (!SDL_Init(SDL_INIT_AUDIO))  {\n')
