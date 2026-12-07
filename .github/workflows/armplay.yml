@@ -1,0 +1,95 @@
+name: Build xemu core for ArmPlay
+
+# Builds the original Xbox emulator xemu (izzy2lost's Android port of it, which carries the Android fixes: coroutines, Vulkan
+# on a phone, the DSP JIT) as a libretro core for ArmPlay, with ArmPlay's changes from armplay/, and publishes it as the
+# release "armplay-latest". On every push to main, or by hand.
+on:
+  push:
+    branches: [ main ]
+    paths-ignore: [ 'README.md' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  NDK_VERSION: 30.0.15729638
+  # the port's commit this is built from (raise it to take newer work)
+  XEMU_REPO: https://github.com/izzy2lost/xemu
+  XEMU_COMMIT: aa836ba759488f310013cecd5bf0e71a07574b21
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: armplay-xemu
+
+      - name: Clone xemu (Android port)
+        run: |
+          git init -q xemu && cd xemu
+          git remote add origin "$XEMU_REPO"
+          git fetch -q --depth 1 origin "$XEMU_COMMIT" && git checkout -q FETCH_HEAD
+          git log -1 --format='%H %ci %s' | tee ../xemu-commit.txt
+
+      - name: Apply ArmPlay's changes
+        run: |
+          cd xemu
+          if [ -f ../armplay-xemu/armplay/apply_patch.py ]; then python3 ../armplay-xemu/armplay/apply_patch.py ../armplay-xemu; fi
+          git diff > ../armplay-changes.diff; git status --short | head -50
+
+      - name: Tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build ccache glslang-tools python3-pip
+          pip3 install --break-system-packages -q "meson>=1.5"
+          rustup target add aarch64-linux-android
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${NDK_VERSION}" > /dev/null
+          echo "NDK=$ANDROID_HOME/ndk/${NDK_VERSION}" >> $GITHUB_ENV
+          cmake --version | head -1; meson --version; cargo --version
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: xemu-android-${{ github.run_id }}
+          restore-keys: xemu-android-
+
+      - name: Configure
+        run: |
+          cmake -S xemu/android/app/src/main/cpp -B build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-30 -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_C_FLAGS_RELEASE="-O2 -g0 -fvisibility=hidden" -DCMAKE_CXX_FLAGS_RELEASE="-O2 -g0 -fvisibility=hidden" \
+            -DCMAKE_CXX_FLAGS="-std=c++17 -fexceptions -frtti" \
+            -DXEMU_ANDROID_BUILD_ID=3 -DXEMU_ENABLE_XISO_CONVERTER=OFF -DARMPLAY_LIBRETRO=ON
+
+      - name: Build
+        run: |
+          target=xemu; grep -q "xemu_libretro" build/build.ninja && target=xemu_libretro
+          echo "building $target"
+          cmake --build build --target $target -j$(nproc) 2>&1 | tail -300
+          find build -name "lib$target*.so" | head
+
+      - name: Package
+        run: |
+          so=$(find build -name "libxemu_libretro_android.so" | head -1)
+          if [ -z "$so" ]; then echo "no libretro core yet (stock build only)"; exit 0; fi
+          mkdir out
+          $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip --strip-unneeded -o out/xemu_libretro_android.so "$so"
+          $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm -D --defined-only out/xemu_libretro_android.so | grep " retro_run$"
+          cd out && zip -9 ../xemu_libretro_android.so.zip *.so && cd ..
+          mkdir src-changes && cp armplay-changes.diff xemu-commit.txt src-changes/ && cp -r armplay-xemu/armplay src-changes/
+          (cd src-changes && zip -qr ../source-changes.zip .)
+          echo "PUBLISH=1" >> $GITHUB_ENV
+
+      - name: Publish release armplay-latest
+        if: env.PUBLISH == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd armplay-xemu
+          notes="xemu (from izzy2lost's Android port, $(cut -c1-8 ../xemu-commit.txt)) built as a libretro core for ArmPlay (Android arm64). GPL-2.0-or-later; source-changes.zip has ArmPlay's changes and the commit they apply to."
+          gh release delete armplay-latest --yes --cleanup-tag 2>/dev/null || true
+          gh release create armplay-latest ../xemu_libretro_android.so.zip ../source-changes.zip --title "ArmPlay xemu core" --notes "$notes"
