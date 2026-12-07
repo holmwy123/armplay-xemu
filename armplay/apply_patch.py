@@ -137,3 +137,30 @@ if (ours / 'armplay' / 'libretro').exists():
          '    }\n'
          '#endif\n'
          '    if (!SDL_Init(SDL_INIT_AUDIO))  {\n')
+
+    # 7. Save states: xemu's own snapshots (kept inside the hard drive image), asked for from the core instead of the port's Java
+    #    menu. The request is carried out on the display thread with the big QEMU lock held, like the menu's
+    edit(f'{CPP}/xemu_snapshots_stub.c', 'static jboolean dispatch_snapshot(JNIEnv *env, jstring jname, SnapOpType type)\n',
+         '#ifdef ARMPLAY_LIBRETRO\n'
+         'bool armplay_snapshot(int save, const char *name, char *error, int error_len)\n'
+         '{\n'
+         '    pthread_mutex_lock(&g_snap_req.lock);\n'
+         '    g_snap_req.type = save ? SNAP_SAVE : SNAP_LOAD;\n'
+         '    g_snap_req.pending = true;\n'
+         '    SDL_SetAtomicInt(&g_snapshot_pending, 1);\n'
+         '    g_snap_req.done = false;\n'
+         '    strncpy(g_snap_req.name, name, sizeof(g_snap_req.name) - 1);\n'
+         '    g_snap_req.name[sizeof(g_snap_req.name) - 1] = \'\\0\';\n'
+         '    while (!g_snap_req.done) {\n'
+         '        pthread_cond_wait(&g_snap_req.cond, &g_snap_req.lock);\n'
+         '    }\n'
+         '    bool ok = g_snap_req.success;\n'
+         '    if (error && error_len > 0) {\n'
+         '        g_strlcpy(error, g_snap_req.error, error_len);\n'
+         '    }\n'
+         '    g_snap_req.type = SNAP_NONE;\n'
+         '    pthread_mutex_unlock(&g_snap_req.lock);\n'
+         '    return ok;\n'
+         '}\n'
+         '#endif\n\n'
+         'static jboolean dispatch_snapshot(JNIEnv *env, jstring jname, SnapOpType type)\n')

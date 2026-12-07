@@ -59,6 +59,8 @@ void armplay_xemu_settings(const char *toml, const char *mcpx, const char *flash
 void armplay_xemu_settings_save(void);
 // hw/xbox/mcpx/apu/apu.c (ArmPlay's patch): one stretch of sound, pulled the way a device's callback would
 void armplay_apu_pull(uint8_t *buf, int bytes);
+// android/app/src/main/cpp/xemu_snapshots_stub.c (ArmPlay's patch): xemu's own snapshot, saved into or loaded from the hard drive image
+bool armplay_snapshot(int save, const char *name, char *error, int error_len);
 }
 
 namespace {
@@ -487,9 +489,53 @@ RETRO_API void retro_run() {
 
 RETRO_API void retro_reset() {}
 RETRO_API void retro_set_controller_port_device(unsigned, unsigned) {}
-RETRO_API size_t retro_serialize_size() { return 0; }
-RETRO_API bool retro_serialize(void *, size_t) { return false; }
-RETRO_API bool retro_unserialize(const void *, size_t) { return false; }
+// Save states are xemu's snapshots, kept inside the hard drive image under a name: the state the frontend keeps is that name.
+// ArmPlay says which slot it is saving to in <xemu>/slot.txt just before (so each slot has one snapshot, replaced when saved
+// again); any other save (where you left off) is "resume"
+constexpr size_t kStateSize = 64;
+constexpr char kStateMagic[8] = {'X', 'E', 'M', 'U', 'S', 'N', 'A', 'P'};
+
+RETRO_API size_t retro_serialize_size() { return running ? kStateSize : 0; }
+
+RETRO_API bool retro_serialize(void *data, size_t size) {
+    if (!running || size < kStateSize) return false;
+    std::string slot = "resume";
+    const auto slot_file = std::filesystem::path(xemu_dir) / "slot.txt";
+    std::error_code ec;
+    if (std::filesystem::exists(slot_file, ec)) {
+        const auto age = std::filesystem::file_time_type::clock::now() - std::filesystem::last_write_time(slot_file, ec);
+        if (age < std::chrono::seconds(10)) {
+            if (FILE *f = std::fopen(slot_file.string().c_str(), "r")) {
+                char buf[24] = {};
+                if (std::fgets(buf, sizeof(buf), f)) slot = std::string(buf).substr(0, std::string(buf).find_first_of("\r\n"));
+                std::fclose(f);
+            }
+            std::filesystem::remove(slot_file, ec);
+        }
+    }
+    const std::string name = "armplay-" + slot;
+    char err[256] = {};
+    if (!armplay_snapshot(1, name.c_str(), err, sizeof(err))) {
+        WriteStatus(("save state failed: " + std::string(err)).c_str());
+        return false;
+    }
+    std::memset(data, 0, kStateSize);
+    std::memcpy(data, kStateMagic, sizeof(kStateMagic));
+    std::strncpy(static_cast<char *>(data) + 8, name.c_str(), kStateSize - 9);
+    return true;
+}
+
+RETRO_API bool retro_unserialize(const void *data, size_t size) {
+    if (!running || size < kStateSize || std::memcmp(data, kStateMagic, sizeof(kStateMagic)) != 0) return false;
+    char name[kStateSize] = {};
+    std::strncpy(name, static_cast<const char *>(data) + 8, kStateSize - 9);
+    char err[256] = {};
+    if (!armplay_snapshot(0, name, err, sizeof(err))) {
+        WriteStatus(("load state failed: " + std::string(err)).c_str());
+        return false;
+    }
+    return true;
+}
 RETRO_API void retro_cheat_reset() {}
 RETRO_API void retro_cheat_set(unsigned, bool, const char *) {}
 RETRO_API unsigned retro_get_region() { return RETRO_REGION_NTSC; }
