@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdarg>
 #include <deque>
 #include <chrono>
@@ -65,7 +66,7 @@ void armplay_xemu_settings(const char *toml, const char *mcpx, const char *flash
                            const char *dvd, int surface_scale);
 void armplay_xemu_settings_save(void);
 extern const char *armplay_base_path;
-uint64_t armplay_guest_pc(void);
+uint64_t armplay_guest_pc(int kick);
 // hw/xbox/mcpx/apu/apu.c (ArmPlay's patch): one stretch of sound, pulled the way a device's callback would
 void armplay_apu_pull(uint8_t *buf, int bytes);
 // android/app/src/main/cpp/xemu_snapshots_stub.c (ArmPlay's patch): xemu's own snapshot, saved into or loaded from the hard drive image
@@ -114,6 +115,7 @@ int import_fails = 0;
 // xemu's own log (its Android log lines and what it prints): into <xemu>/log.txt, and the last lines into the status file
 std::mutex log_mutex;
 std::deque<std::string> log_tail;
+std::vector<std::string> log_errors;          // the first lines that say something failed, kept for good
 FILE *log_file = nullptr;
 size_t log_bytes = 0;
 void LogLine(const char *tag, const char *text) {
@@ -125,6 +127,11 @@ void LogLine(const char *tag, const char *text) {
     const bool keep = body.find("[CPU-") == std::string::npos && line.size() > std::string(tag ? tag : "").size() + 8;
     if (line.size() > 220) line.resize(220);
     if (keep) { log_tail.push_back(line); while (log_tail.size() > 14) log_tail.pop_front(); }
+    if (keep && log_errors.size() < 10) {
+        std::string low = line; for (auto &c : low) c = (char)std::tolower((unsigned char)c);
+        for (const char *w : {"fail", "error", "invalid", "disabled", "missing", "cannot", "can't", "unable"})
+            if (low.find(w) != std::string::npos) { log_errors.push_back(line); break; }
+    }
     if (log_file && log_bytes < 4u * 1024 * 1024) { log_bytes += std::fprintf(log_file, "%s\n", line.c_str()); std::fflush(log_file); }
 }
 
@@ -141,11 +148,16 @@ void WriteStatus(const char *note = nullptr) {
     if (running) {
         // the Xbox processor's place, sampled a few times: one address over and over = stuck in a loop there
         char pcs[160] = {}; size_t o = 0;
-        for (int i = 0; i < 4; i++) { o += std::snprintf(pcs + o, sizeof(pcs) - o, " %08llx", (unsigned long long)armplay_guest_pc()); std::this_thread::sleep_for(std::chrono::milliseconds(3)); }
+        for (int i = 0; i < 6; i++) {
+            armplay_guest_pc(1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(4));
+            o += std::snprintf(pcs + o, sizeof(pcs) - o, " %08llx", (unsigned long long)armplay_guest_pc(0));
+        }
         std::fprintf(f, "Xbox running %d, processor at%s\n", runstate_is_running() ? 1 : 0, pcs);
     }
     {
         std::lock_guard<std::mutex> lock(log_mutex);
+        for (const auto &l : log_errors) std::fprintf(f, "log (problem): %s\n", l.c_str());
         for (const auto &l : log_tail) std::fprintf(f, "log: %s\n", l.c_str());
     }
     std::fclose(f);

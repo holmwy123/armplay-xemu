@@ -30,11 +30,17 @@ void armplay_xemu_settings_save(void)
     xemu_settings_save();
 }
 
-/* Where the Xbox's processor is (its program counter), for the status file: a start that hangs shows where */
-uint64_t armplay_guest_pc(void)
+/* Where the Xbox's processor is (its program counter), for the status file: a start that hangs shows where.
+ * kick: make it stop at the end of its current block first (blocks chained together don't note where they are, so without
+ * that the place read is where it last stopped, which can be long ago) */
+uint64_t armplay_guest_pc(int kick)
 {
     CPUState *cs = first_cpu;
     if (!cs || !cs->cc || !cs->cc->get_pc) {
+        return 0;
+    }
+    if (kick) {
+        cpu_exit(cs);
         return 0;
     }
     return cs->cc->get_pc(cs);
