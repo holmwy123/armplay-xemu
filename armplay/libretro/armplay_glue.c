@@ -9,6 +9,9 @@
 /* xemu's own folder for its caches, ending in "/" (see apply_patch.py, part 8); set by the core */
 const char *armplay_base_path = 0;
 
+/* present in the core only: xemu's SDL event pump is skipped there (see apply_patch.py, part 9) */
+int armplay_core_marker = 1;
+
 void armplay_xemu_settings(const char *toml, const char *mcpx, const char *flash, const char *hdd,
                            const char *eeprom, const char *dvd, int surface_scale)
 {

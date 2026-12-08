@@ -173,3 +173,13 @@ edit(f'{CPP}/xemu_settings_android.cc',
      'const char *xemu_settings_get_base_path(void)\n{\n'
      '    if (&armplay_base_path && armplay_base_path) return armplay_base_path;\n'
      '    static const char *base_path = NULL;\n')
+
+# 9. No SDL events in a core: SDL's Android side was never started (no Java activity of its own), so its event pump waited
+#    for the app to come back to the foreground, forever, while holding QEMU's main lock. The Xbox's processor needs that
+#    lock for its first hardware access and stopped there: a black screen. ArmPlay brings the controllers itself.
+edit('ui/xemu.c', 'void sdl2_poll_events(struct sdl2_console *scon)\n{\n',
+     'extern int armplay_core_marker __attribute__((weak));\n'
+     'void sdl2_poll_events(struct sdl2_console *scon)\n{\n'
+     '    if (&armplay_core_marker) {\n'
+     '        return;\n'
+     '    }\n')
