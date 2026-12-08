@@ -45,3 +45,38 @@ uint64_t armplay_guest_pc(int kick)
     }
     return cs->cc->get_pc(cs);
 }
+
+/* The Xbox processor's registers and the 32 bytes at ESI (in the boot ROM, ESI walks the BIOS's start-up instructions,
+ * so those bytes are the one it is on): into [out], for the status file. Called after armplay_guest_pc(1) has made it stop
+ * at a block's end, so the registers are current */
+void armplay_guest_regs(char *out, int len)
+{
+    CPUState *cs = first_cpu;
+    out[0] = 0;
+    if (!cs) {
+        return;
+    }
+    char *buf = NULL;
+    size_t size = 0;
+    FILE *f = open_memstream(&buf, &size);
+    if (!f) {
+        return;
+    }
+    cpu_dump_state(cs, f, 0);
+    fclose(f);
+    int o = snprintf(out, len, "%s", buf ? buf : "");
+    free(buf);
+    /* ESI is the 7th general register in the dump's order; read it back from the text ("ESI=xxxxxxxx") */
+    const char *e = strstr(out, "ESI=");
+    if (e && o < len - 120) {
+        unsigned long esi = strtoul(e + 4, NULL, 16);
+        uint8_t mem[32];
+        if (cpu_memory_rw_debug(cs, esi, mem, sizeof(mem), false) == 0) {
+            o += snprintf(out + o, len - o, "at ESI:");
+            for (int i = 0; i < 32 && o < len - 4; i++) {
+                o += snprintf(out + o, len - o, " %02x", mem[i]);
+            }
+            snprintf(out + o, len - o, "\n");
+        }
+    }
+}

@@ -67,6 +67,7 @@ void armplay_xemu_settings(const char *toml, const char *mcpx, const char *flash
 void armplay_xemu_settings_save(void);
 extern const char *armplay_base_path;
 uint64_t armplay_guest_pc(int kick);
+void armplay_guest_regs(char *out, int len);
 // hw/xbox/mcpx/apu/apu.c (ArmPlay's patch): one stretch of sound, pulled the way a device's callback would
 void armplay_apu_pull(uint8_t *buf, int bytes);
 // android/app/src/main/cpp/xemu_snapshots_stub.c (ArmPlay's patch): xemu's own snapshot, saved into or loaded from the hard drive image
@@ -154,6 +155,15 @@ void WriteStatus(const char *note = nullptr) {
             o += std::snprintf(pcs + o, sizeof(pcs) - o, " %08llx", (unsigned long long)armplay_guest_pc(0));
         }
         std::fprintf(f, "Xbox running %d, processor at%s\n", runstate_is_running() ? 1 : 0, pcs);
+        // its registers (once a minute is plenty: the lines are long)
+        static int reg_turn = 0;
+        if (reg_turn++ % 4 == 0) {
+            armplay_guest_pc(1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(4));
+            char regs[2048];
+            armplay_guest_regs(regs, sizeof(regs));
+            std::fprintf(f, "%s", regs);
+        }
     }
     {
         std::lock_guard<std::mutex> lock(log_mutex);
@@ -363,6 +373,8 @@ void Present() {
 
 // While retro_run isn't coming (pause menu, closing) xemu's frames are taken and given straight back, so its display thread
 // never waits for a free buffer
+std::mutex pause_mutex;
+
 void DrainLoop() {
     while (!drain_stop.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(8));
@@ -372,7 +384,10 @@ void DrainLoop() {
         AImage *img = nullptr;
         while (AImageReader_acquireNextImage(reader, &img) == AMEDIA_OK && img) { AImage_delete(img); img = nullptr; }
         // and the console pauses (resumed by the next retro_run)
-        if (running && !paused && NowMs() - last_run_ms.load() > 300) { paused = true; xemu_android_pause_emulation(); }
+        if (running && NowMs() - last_run_ms.load() > 300) {
+            std::lock_guard<std::mutex> pl(pause_mutex);          // (with retro_run's resume: a resume in between left the Xbox stopped for good)
+            if (!paused && NowMs() - last_run_ms.load() > 300) { xemu_android_pause_emulation(); paused = true; }
+        }
     }
 }
 
@@ -582,7 +597,10 @@ RETRO_API void retro_unload_game() {
 RETRO_API void retro_run() {
     last_run_ms = NowMs();
     run_calls++;
-    if (paused.exchange(false)) xemu_android_resume_emulation();
+    if (paused.load()) {
+        std::lock_guard<std::mutex> pl(pause_mutex);
+        if (paused.exchange(false)) xemu_android_resume_emulation();
+    }
     if (input_poll_cb) input_poll_cb();
 
     // Controllers: the frontend's ports 0-3 as the Xbox's four controller ports
