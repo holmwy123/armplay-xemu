@@ -195,4 +195,5 @@ edit('hw/xbox/nv2a/nv2a.c',
      '        if (&armplay_core_marker) {\n            return h * k ^ qatomic_read(&d->pvideo.write_seq);\n        }\n    }\n')
 edit('ui/xemu.c',
      '    if (shown_at && generation == shown_generation &&\n        now - shown_at < 33000) {\n',
+     '    extern int armplay_core_marker __attribute__((weak));\n'
      '    if (shown_at && generation == shown_generation &&\n        now - shown_at < (&armplay_core_marker ? 250000 : 33000)) {\n')
