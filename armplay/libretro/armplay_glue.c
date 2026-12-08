@@ -4,6 +4,7 @@
  */
 #include "qemu/osdep.h"
 #include "xemu-settings.h"
+#include "hw/core/cpu.h"
 
 /* xemu's own folder for its caches, ending in "/" (see apply_patch.py, part 8); set by the core */
 const char *armplay_base_path = 0;
@@ -27,4 +28,14 @@ void armplay_xemu_settings(const char *toml, const char *mcpx, const char *flash
 void armplay_xemu_settings_save(void)
 {
     xemu_settings_save();
+}
+
+/* Where the Xbox's processor is (its program counter), for the status file: a start that hangs shows where */
+uint64_t armplay_guest_pc(void)
+{
+    CPUState *cs = first_cpu;
+    if (!cs || !cs->cc || !cs->cc->get_pc) {
+        return 0;
+    }
+    return cs->cc->get_pc(cs);
 }

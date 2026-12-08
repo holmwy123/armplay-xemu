@@ -65,6 +65,7 @@ void armplay_xemu_settings(const char *toml, const char *mcpx, const char *flash
                            const char *dvd, int surface_scale);
 void armplay_xemu_settings_save(void);
 extern const char *armplay_base_path;
+uint64_t armplay_guest_pc(void);
 // hw/xbox/mcpx/apu/apu.c (ArmPlay's patch): one stretch of sound, pulled the way a device's callback would
 void armplay_apu_pull(uint8_t *buf, int bytes);
 // android/app/src/main/cpp/xemu_snapshots_stub.c (ArmPlay's patch): xemu's own snapshot, saved into or loaded from the hard drive image
@@ -118,10 +119,12 @@ size_t log_bytes = 0;
 void LogLine(const char *tag, const char *text) {
     std::lock_guard<std::mutex> lock(log_mutex);
     std::string line = std::string(tag ? tag : "") + ": " + text;
-    while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+    while (!line.empty() && (line.back() == '\n' || line.back() == '\r' || line.back() == ' ')) line.pop_back();
+    // the status keeps what says something: not the processor trace of the first blocks, nor the empty pieces of a split message
+    const std::string body = std::string(text ? text : "");
+    const bool keep = body.find("[CPU-") == std::string::npos && line.size() > std::string(tag ? tag : "").size() + 8;
     if (line.size() > 220) line.resize(220);
-    log_tail.push_back(line);
-    while (log_tail.size() > 14) log_tail.pop_front();
+    if (keep) { log_tail.push_back(line); while (log_tail.size() > 14) log_tail.pop_front(); }
     if (log_file && log_bytes < 4u * 1024 * 1024) { log_bytes += std::fprintf(log_file, "%s\n", line.c_str()); std::fflush(log_file); }
 }
 
@@ -135,7 +138,12 @@ void WriteStatus(const char *note = nullptr) {
     std::fprintf(f, "%s, paused %d\n", widescreen ? "widescreen" : "4:3", paused ? 1 : 0);
     if (!status_note.empty()) std::fprintf(f, "%s\n", status_note.c_str());
     if (note) std::fprintf(f, "%s\n", note);
-    if (running) std::fprintf(f, "Xbox running %d\n", runstate_is_running() ? 1 : 0);
+    if (running) {
+        // the Xbox processor's place, sampled a few times: one address over and over = stuck in a loop there
+        char pcs[160] = {}; size_t o = 0;
+        for (int i = 0; i < 4; i++) { o += std::snprintf(pcs + o, sizeof(pcs) - o, " %08llx", (unsigned long long)armplay_guest_pc()); std::this_thread::sleep_for(std::chrono::milliseconds(3)); }
+        std::fprintf(f, "Xbox running %d, processor at%s\n", runstate_is_running() ? 1 : 0, pcs);
+    }
     {
         std::lock_guard<std::mutex> lock(log_mutex);
         for (const auto &l : log_tail) std::fprintf(f, "log: %s\n", l.c_str());
