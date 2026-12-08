@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdarg>
+#include <deque>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -57,6 +59,7 @@ void xemu_android_request_exit(void);
 void xemu_android_set_display_mode_setting(int mode);
 bool xemu_get_widescreen(void);
 uint64_t nv2a_get_display_generation(void);
+bool runstate_is_running(void);
 // armplay_glue.c
 void armplay_xemu_settings(const char *toml, const char *mcpx, const char *flash, const char *hdd, const char *eeprom,
                            const char *dvd, int surface_scale);
@@ -107,6 +110,21 @@ int num_players = 1;
 uint64_t images_taken = 0, frames_drawn = 0, run_calls = 0;
 int import_fails = 0;
 
+// xemu's own log (its Android log lines and what it prints): into <xemu>/log.txt, and the last lines into the status file
+std::mutex log_mutex;
+std::deque<std::string> log_tail;
+FILE *log_file = nullptr;
+size_t log_bytes = 0;
+void LogLine(const char *tag, const char *text) {
+    std::lock_guard<std::mutex> lock(log_mutex);
+    std::string line = std::string(tag ? tag : "") + ": " + text;
+    while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+    if (line.size() > 220) line.resize(220);
+    log_tail.push_back(line);
+    while (log_tail.size() > 14) log_tail.pop_front();
+    if (log_file && log_bytes < 4u * 1024 * 1024) { log_bytes += std::fprintf(log_file, "%s\n", line.c_str()); std::fflush(log_file); }
+}
+
 void WriteStatus(const char *note = nullptr) {
     if (status_path.empty()) return;
     FILE *f = std::fopen(status_path.c_str(), "w");
@@ -117,6 +135,11 @@ void WriteStatus(const char *note = nullptr) {
     std::fprintf(f, "%s, paused %d\n", widescreen ? "widescreen" : "4:3", paused ? 1 : 0);
     if (!status_note.empty()) std::fprintf(f, "%s\n", status_note.c_str());
     if (note) std::fprintf(f, "%s\n", note);
+    if (running) std::fprintf(f, "Xbox running %d\n", runstate_is_running() ? 1 : 0);
+    {
+        std::lock_guard<std::mutex> lock(log_mutex);
+        for (const auto &l : log_tail) std::fprintf(f, "log: %s\n", l.c_str());
+    }
     std::fclose(f);
 }
 
@@ -456,6 +479,13 @@ RETRO_API void retro_deinit() {}
 RETRO_API bool retro_load_game(const retro_game_info *game) {
     if (!game || !game->path) return false;
     InstallCrashHandler();
+    if (!log_file) {
+        log_file = std::fopen((xemu_dir + "/log.txt").c_str(), "w");
+        if (log_file) {          // what xemu prints goes there too
+            dup2(fileno(log_file), 2);
+            setvbuf(stderr, nullptr, _IOLBF, 0);
+        }
+    }
     WriteStatus("loading: looking for the Xbox files");
     const XboxFiles files = FindFiles();
     if (files.mcpx.empty() || files.flash.empty() || files.hdd.empty()) {
@@ -636,3 +666,19 @@ RETRO_API void *retro_get_memory_data(unsigned) { return nullptr; }
 RETRO_API size_t retro_get_memory_size(unsigned) { return 0; }
 
 } // extern "C"
+
+// xemu's Android log lines: kept (see LogLine) and passed on to Android's log. This core's own definition: with -Bsymbolic the
+// calls inside it come here first
+extern "C" int __android_log_vprint(int prio, const char *tag, const char *fmt, va_list ap) {
+    char buf[1024];
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    LogLine(tag, buf);
+    return __android_log_write(prio, tag, buf);
+}
+extern "C" int __android_log_print(int prio, const char *tag, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    const int r = __android_log_vprint(prio, tag, fmt, ap);
+    va_end(ap);
+    return r;
+}
