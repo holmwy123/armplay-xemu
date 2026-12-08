@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <sys/syscall.h>
 #include <pthread.h>
 #include <dirent.h>
 #include <cctype>
@@ -116,6 +117,64 @@ int num_players = 1;
 uint64_t images_taken = 0, frames_drawn = 0, run_calls = 0;
 int import_fails = 0;
 
+// ---------------------------------------------------------------- where another thread is: a signal to it, which notes its stack
+
+constexpr int kSampleSig = 44;          // (a real-time signal nothing else here uses: SIGRTMIN is 34 on Android, bionic keeps a few)
+char sample_buf[1600];
+std::atomic<int> sample_done{0};
+struct SampleState { char *p; size_t left; int n; };
+_Unwind_Reason_Code SampleOne(struct _Unwind_Context *ctx, void *arg) {
+    auto *st = static_cast<SampleState *>(arg);
+    const uintptr_t pc = _Unwind_GetIP(ctx);
+    if (!pc || st->n >= 14 || st->left < 80) return _URC_END_OF_STACK;
+    Dl_info info{};
+    int w;
+    if (dladdr(reinterpret_cast<void *>(pc), &info) && info.dli_fname) {
+        const char *lib = std::strrchr(info.dli_fname, '/'); lib = lib ? lib + 1 : info.dli_fname;
+        w = std::snprintf(st->p, st->left, " %s+%lx%s%s", lib, (unsigned long)(pc - (uintptr_t)info.dli_fbase), info.dli_sname ? ":" : "", info.dli_sname ? info.dli_sname : "");
+    } else {
+        w = std::snprintf(st->p, st->left, " %p", (void *)pc);
+    }
+    if (w > 0 && (size_t)w < st->left) { st->p += w; st->left -= w; }
+    st->n++;
+    return _URC_NO_REASON;
+}
+void SampleHandler(int, siginfo_t *, void *) {
+    SampleState st{sample_buf, sizeof(sample_buf), 0};
+    sample_buf[0] = 0;
+    _Unwind_Backtrace(SampleOne, &st);
+    sample_done = 1;
+}
+std::string SampleThread(pid_t tid) {
+    static bool installed = false;
+    if (!installed) {
+        struct sigaction sa{};
+        sa.sa_sigaction = SampleHandler;
+        sa.sa_flags = SA_SIGINFO | SA_RESTART;
+        sigemptyset(&sa.sa_mask);
+        sigaction(kSampleSig, &sa, nullptr);
+        installed = true;
+    }
+    sample_done = 0;
+    if (syscall(SYS_tgkill, getpid(), tid, kSampleSig) != 0) return "(no signal)";
+    for (int i = 0; i < 100 && !sample_done.load(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return sample_done.load() ? std::string(sample_buf) : "(no answer)";
+}
+// the thread of this process with that name, or 0
+pid_t ThreadNamed(const char *want) {
+    pid_t found = 0;
+    if (DIR *d = opendir("/proc/self/task")) {
+        while (dirent *e = readdir(d)) {
+            if (e->d_name[0] == '.') continue;
+            char path[96], name[64] = {};
+            std::snprintf(path, sizeof(path), "/proc/self/task/%s/comm", e->d_name);
+            if (FILE *f = std::fopen(path, "r")) { if (std::fgets(name, sizeof(name), f)) { name[std::strcspn(name, "\n")] = 0; if (std::strcmp(name, want) == 0) found = std::atoi(e->d_name); } std::fclose(f); }
+        }
+        closedir(d);
+    }
+    return found;
+}
+
 // xemu's own log (its Android log lines and what it prints): into <xemu>/log.txt, and the last lines into the status file
 std::mutex log_mutex;
 std::deque<std::string> log_tail;
@@ -177,6 +236,17 @@ void WriteStatus(const char *note = nullptr) {
         std::string line = "threads:";
         for (size_t i = 0; i < ts.size() && i < 10; i++) line += " [" + ts[i].name + " " + ts[i].st + " " + std::to_string(ts[i].ticks / 100) + "s]";
         std::fprintf(f, "%s\n", line.c_str());
+        // where the busiest and the Xbox processor's threads are, twice each (the same places both times: stuck there)
+        for (const char *who : {"xemu display", "CPU 0/TCG"}) {
+            if (pid_t tid = ThreadNamed(who)) {
+                for (int k = 0; k < 2; k++) {
+                    std::fprintf(f, "stack of %s:%s\n", who, SampleThread(tid).c_str());
+                    std::this_thread::sleep_for(std::chrono::milliseconds(7));
+                }
+            } else {
+                std::fprintf(f, "no thread named %s\n", who);
+            }
+        }
     }
     if (running) {
         // the Xbox processor's place, sampled a few times: one address over and over = stuck in a loop there
