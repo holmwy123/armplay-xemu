@@ -183,3 +183,16 @@ edit('ui/xemu.c', 'void sdl2_poll_events(struct sdl2_console *scon)\n{\n',
      '    if (&armplay_core_marker) {\n'
      '        return;\n'
      '    }\n')
+
+# 10. Flicker (Halo's menu showed a whole frame and a half-drawn one in turn): the display is redrawn when the guest's picture
+#     may have changed, and the scanout address counts as a change, but the Xbox programs the next address before the graphics
+#     chip has finished that frame. In the core a new picture is a finished frame (a flip) or a video overlay write; and the
+#     redraw that happens anyway when nothing changed comes every 250 ms instead of 33 (it was the other half-drawn picture).
+edit('hw/xbox/nv2a/nv2a.c',
+     '    const uint64_t k = 0x9e3779b97f4a7c15ull;\n    uint64_t h = qatomic_read(&g_nv2a_stats.frame_count);\n',
+     '    const uint64_t k = 0x9e3779b97f4a7c15ull;\n    uint64_t h = qatomic_read(&g_nv2a_stats.frame_count);\n'
+     '    {\n        extern int armplay_core_marker __attribute__((weak));\n'
+     '        if (&armplay_core_marker) {\n            return h * k ^ qatomic_read(&d->pvideo.write_seq);\n        }\n    }\n')
+edit('ui/xemu.c',
+     '    if (shown_at && generation == shown_generation &&\n        now - shown_at < 33000) {\n',
+     '    if (shown_at && generation == shown_generation &&\n        now - shown_at < (&armplay_core_marker ? 250000 : 33000)) {\n')
