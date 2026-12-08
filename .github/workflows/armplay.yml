@@ -78,10 +78,15 @@ jobs:
 
       - name: Package
         run: |
+          # libadrenotools' hook libraries, for custom graphics drivers (Turnip): they go beside the core, in its zip
+          cmake --build build --target hook_impl main_hook file_redirect_hook gsl_alloc_hook -j$(nproc) > hooks.log 2>&1 || (tail -30 hooks.log; true)
           so=$(find build -name "libxemu_libretro_android.so" | head -1)
           if [ -z "$so" ]; then echo "no libretro core yet (stock build only)"; exit 0; fi
           mkdir out
           $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip --strip-unneeded -o out/xemu_libretro_android.so "$so"
+          for h in hook_impl main_hook file_redirect_hook gsl_alloc_hook; do
+            f=$(find build -name "lib$h.so" | head -1); test -n "$f" && $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip --strip-unneeded -o out/lib$h.so "$f"
+          done
           $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm -D --defined-only out/xemu_libretro_android.so | grep " retro_run$"
           cd out && zip -9 ../xemu_libretro_android.so.zip *.so && cd ..
           # the functions' names and addresses, so a crash report's offsets ("+0x31fb44") can be read

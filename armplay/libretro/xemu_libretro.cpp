@@ -28,6 +28,7 @@
 #include <android/log.h>
 #include <android/native_window.h>
 #include <dlfcn.h>
+#include <adrenotools/driver.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/prctl.h>
@@ -237,7 +238,8 @@ void WriteStatus(const char *note = nullptr) {
         for (size_t i = 0; i < ts.size() && i < 10; i++) line += " [" + ts[i].name + " " + ts[i].st + " " + std::to_string(ts[i].ticks / 100) + "s]";
         std::fprintf(f, "%s\n", line.c_str());
         // where the busiest and the Xbox processor's threads are, twice each (the same places both times: stuck there)
-        for (const char *who : {"xemu display", "CPU 0/TCG"}) {
+        const bool stuck = nv2a_get_display_generation() == 0 && run_calls > 900;          // (nothing on the Xbox's screen after 15 s)
+        if (stuck) for (const char *who : {"xemu display", "CPU 0/TCG"}) {
             if (pid_t tid = ThreadNamed(who)) {
                 for (int k = 0; k < 2; k++) {
                     std::fprintf(f, "stack of %s:%s\n", who, SampleThread(tid).c_str());
@@ -259,7 +261,7 @@ void WriteStatus(const char *note = nullptr) {
         std::fprintf(f, "Xbox running %d, processor at%s\n", runstate_is_running() ? 1 : 0, pcs);
         // its registers (once a minute is plenty: the lines are long)
         static int reg_turn = 0;
-        if (reg_turn++ % 4 == 0) {
+        if (nv2a_get_display_generation() == 0 && reg_turn++ % 4 == 0) {
             armplay_guest_pc(1);
             std::this_thread::sleep_for(std::chrono::milliseconds(4));
             char regs[2048];
@@ -555,8 +557,12 @@ void armplay_vulkan_drawable_size(int *w, int *h) {
 // The port's own hooks that its app (xemu_android.cpp, not built here) provides
 bool xemu_android_is_debug_logging_enabled(void) { return false; }
 bool nv2a_android_copy_readback(uint8_t **, size_t *, int *, int *) { return false; }
-PFN_vkGetInstanceProcAddr xemu_android_get_vk_proc_addr(void) { return nullptr; }          // (the phone's own driver for now)
-bool xemu_android_vulkan_custom_driver_zip_loaded(void) { return false; }
+// A custom graphics driver (Turnip, from ArmPlay's driver setting), loaded with libadrenotools as the port's app does
+void *custom_vulkan = nullptr;
+PFN_vkGetInstanceProcAddr xemu_android_get_vk_proc_addr(void) {
+    return custom_vulkan ? reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(custom_vulkan, "vkGetInstanceProcAddr")) : nullptr;
+}
+bool xemu_android_vulkan_custom_driver_zip_loaded(void) { return custom_vulkan != nullptr; }
 int xemu_android_dvd_fd_is_readonly(void) { return 1; }
 void xemu_android_persist_tb_cache(void) {}
 bool xemu_android_lightgun_get(float *, float *, bool *) { return false; }
@@ -659,6 +665,18 @@ RETRO_API bool retro_load_game(const retro_game_info *game) {
     status_note = "files: " + files.mcpx + " | " + files.flash + " | " + files.hdd;
 
     // The same order as the port's app: the display first, then QEMU on its own thread, then the display loop on another
+    // the graphics driver: a custom one from ArmPlay's setting, its hook libraries beside this core (they come in its zip)
+    std::string driver_note = "driver: the phone's own";
+    if (const char *d = GetVar("xemu_gpu_driver"); d && *d && std::filesystem::exists(d) && !custom_vulkan) {
+        Dl_info info{};
+        dladdr(reinterpret_cast<void *>(&retro_load_game), &info);
+        const std::string hook_dir = info.dli_fname ? std::filesystem::path(info.dli_fname).parent_path().string() + "/" : "";
+        const std::filesystem::path dp(d);
+        const std::string ddir = dp.parent_path().string() + "/", dname = dp.filename().string();
+        custom_vulkan = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, nullptr, hook_dir.c_str(), ddir.c_str(), dname.c_str(), nullptr, nullptr);
+        driver_note = custom_vulkan ? "driver: " + dname : "driver: " + dname + " didn't load, the phone's own";
+    }
+    status_note += "\n" + driver_note;
     WriteStatus("loading: display");
     xemu_android_display_preinit();
     WriteStatus("loading: starting QEMU");
