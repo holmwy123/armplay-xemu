@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <pthread.h>
+#include <dirent.h>
 #include <cctype>
 #include <cstdarg>
 #include <deque>
@@ -68,6 +70,7 @@ void armplay_xemu_settings_save(void);
 extern const char *armplay_base_path;
 uint64_t armplay_guest_pc(int kick);
 void armplay_guest_regs(char *out, int len);
+void qemu_thread_naming(bool enable);
 // hw/xbox/mcpx/apu/apu.c (ArmPlay's patch): one stretch of sound, pulled the way a device's callback would
 void armplay_apu_pull(uint8_t *buf, int bytes);
 // android/app/src/main/cpp/xemu_snapshots_stub.c (ArmPlay's patch): xemu's own snapshot, saved into or loaded from the hard drive image
@@ -146,6 +149,35 @@ void WriteStatus(const char *note = nullptr) {
     std::fprintf(f, "%s, paused %d\n", widescreen ? "widescreen" : "4:3", paused ? 1 : 0);
     if (!status_note.empty()) std::fprintf(f, "%s\n", status_note.c_str());
     if (note) std::fprintf(f, "%s\n", note);
+    // this process's threads: name, state (R running, S sleeping, D waiting on the system) and CPU time so far, the busiest first
+    {
+        struct T { std::string name; char st; long ticks; };
+        std::vector<T> ts;
+        if (DIR *d = opendir("/proc/self/task")) {
+            while (dirent *e = readdir(d)) {
+                if (e->d_name[0] == '.') continue;
+                char path[96], buf[512] = {};
+                std::snprintf(path, sizeof(path), "/proc/self/task/%s/stat", e->d_name);
+                FILE *sf = std::fopen(path, "r");
+                if (!sf) continue;
+                const size_t n = std::fread(buf, 1, sizeof(buf) - 1, sf);
+                std::fclose(sf);
+                buf[n] = 0;
+                char *l = std::strchr(buf, '('), *r = std::strrchr(buf, ')');
+                if (!l || !r) continue;
+                T t{std::string(l + 1, r), r[2], 0};
+                long v[14] = {};
+                std::sscanf(r + 4, "%ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8], &v[9], &v[10], &v[11], &v[12]);
+                t.ticks = v[10] + v[11];          // utime + stime
+                ts.push_back(t);
+            }
+            closedir(d);
+        }
+        std::sort(ts.begin(), ts.end(), [](const T &a, const T &b) { return a.ticks > b.ticks; });
+        std::string line = "threads:";
+        for (size_t i = 0; i < ts.size() && i < 10; i++) line += " [" + ts[i].name + " " + ts[i].st + " " + std::to_string(ts[i].ticks / 100) + "s]";
+        std::fprintf(f, "%s\n", line.c_str());
+    }
     if (running) {
         // the Xbox processor's place, sampled a few times: one address over and over = stuck in a loop there
         char pcs[160] = {}; size_t o = 0;
@@ -376,6 +408,7 @@ void Present() {
 std::mutex pause_mutex;
 
 void DrainLoop() {
+    pthread_setname_np(pthread_self(), "xemu drain");
     while (!drain_stop.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(8));
         if (NowMs() - last_run_ms.load() < 100) continue;
@@ -563,6 +596,8 @@ RETRO_API bool retro_load_game(const retro_game_info *game) {
     qemu_thread = std::thread([] {
         static char arg0[] = "xemu";
         static char *argv[] = {arg0, nullptr};
+        pthread_setname_np(pthread_self(), "xemu main");
+        qemu_thread_naming(true);          // (QEMU's own threads by name, "CPU 0/TCG" and so on: they all said "GLThread")
         xemu_android_set_qemu_thread_finished(false);
         qemu_init(1, argv);
         InstallCrashHandler();          // (again: QEMU may have put its own in; it runs after ours)
@@ -572,6 +607,7 @@ RETRO_API bool retro_load_game(const retro_game_info *game) {
         xemu_android_set_qemu_thread_finished(true);
     });
     display_thread = std::thread([] {
+        pthread_setname_np(pthread_self(), "xemu display");
         xemu_android_display_wait_ready();
         xemu_android_display_loop();
     });
