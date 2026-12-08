@@ -117,6 +117,8 @@ int num_players = 1;
 // ---------------------------------------------------------------- status file for ArmPlay's Party log
 
 uint64_t images_taken = 0, frames_drawn = 0, run_calls = 0;
+std::mutex pending_load_mutex;
+std::string pending_load;          // a state to load once the game is a few seconds in (see retro_unserialize)
 int import_fails = 0;
 
 // ---------------------------------------------------------------- where another thread is: a signal to it, which notes its stack
@@ -767,6 +769,14 @@ RETRO_API void retro_unload_game() {
 RETRO_API void retro_run() {
     last_run_ms = NowMs();
     run_calls++;
+    if (run_calls >= 240) {          // a state asked for right at the start (see retro_unserialize): loaded now, beside the game
+        std::string name;
+        { std::lock_guard<std::mutex> lock(pending_load_mutex); name.swap(pending_load); }
+        if (!name.empty()) std::thread([name] {
+            char err[256] = {};
+            if (!armplay_snapshot(0, name.c_str(), err, sizeof(err))) WriteStatus(("load state failed: " + std::string(err)).c_str());
+        }).detach();
+    }
     if (paused.load()) {
         std::lock_guard<std::mutex> pl(pause_mutex);
         if (paused.exchange(false)) xemu_android_resume_emulation();
@@ -860,6 +870,13 @@ RETRO_API bool retro_unserialize(const void *data, size_t size) {
     if (!running || size < kStateSize || std::memcmp(data, kStateMagic, sizeof(kStateMagic)) != 0) return false;
     char name[kStateSize] = {};
     std::strncpy(name, static_cast<const char *>(data) + 8, kStateSize - 9);
+    // right as the game starts (where you left off), the Xbox isn't far enough along to load into: it waited there with the game
+    // screen frozen. Loaded a few seconds in instead, beside the game (the screen keeps going while xemu loads)
+    if (run_calls < 240) {
+        std::lock_guard<std::mutex> lock(pending_load_mutex);
+        pending_load = name;
+        return true;
+    }
     char err[256] = {};
     if (!armplay_snapshot(0, name, err, sizeof(err))) {
         WriteStatus(("load state failed: " + std::string(err)).c_str());

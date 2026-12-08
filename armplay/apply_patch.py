@@ -197,3 +197,13 @@ edit('ui/xemu.c',
      '    if (shown_at && generation == shown_generation &&\n        now - shown_at < 33000) {\n',
      '    extern int armplay_core_marker __attribute__((weak));\n'
      '    if (shown_at && generation == shown_generation &&\n        now - shown_at < (&armplay_core_marker ? 250000 : 33000)) {\n')
+
+# 11. Save states (and the list of them) asked SDL for the app's internal folder, which needs the app's Java side: it crashed the
+#     game. ArmPlay's xemu folder instead (states then go in <xemu>/x1box/states for the arcade board; the Xbox's own go in its
+#     hard drive image as before). And xemu's on-screen messages ("toasts") are left out: they need the Java side too.
+edit(f'{CPP}/xemu_snapshots_stub.c', 'const char *base = SDL_GetAndroidInternalStoragePath();',
+     'extern const char *armplay_base_path __attribute__((weak));\n'
+     '    const char *base = (&armplay_base_path && armplay_base_path) ? armplay_base_path : SDL_GetAndroidInternalStoragePath();')
+edit(f'{CPP}/xemu_notifications_stub.c', '    if (!msg || !msg[0]) {\n        return;\n    }\n\n    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();',
+     '    extern int armplay_core_marker __attribute__((weak));\n'
+     '    if (!msg || !msg[0] || &armplay_core_marker) {\n        return;\n    }\n\n    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();')
