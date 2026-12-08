@@ -61,6 +61,7 @@ uint64_t nv2a_get_display_generation(void);
 void armplay_xemu_settings(const char *toml, const char *mcpx, const char *flash, const char *hdd, const char *eeprom,
                            const char *dvd, int surface_scale);
 void armplay_xemu_settings_save(void);
+extern const char *armplay_base_path;
 // hw/xbox/mcpx/apu/apu.c (ArmPlay's patch): one stretch of sound, pulled the way a device's callback would
 void armplay_apu_pull(uint8_t *buf, int bytes);
 // android/app/src/main/cpp/xemu_snapshots_stub.c (ArmPlay's patch): xemu's own snapshot, saved into or loaded from the hard drive image
@@ -481,6 +482,8 @@ RETRO_API bool retro_load_game(const retro_game_info *game) {
     AImageReader_getWindow(reader, &window);
 
     WriteStatus("loading: settings");
+    static std::string base = xemu_dir + "/";
+    armplay_base_path = base.c_str();
     const std::string eeprom = (std::filesystem::path(xemu_dir) / "eeprom.bin").string();
     armplay_xemu_settings((std::filesystem::path(xemu_dir) / "xemu.toml").string().c_str(), files.mcpx.c_str(), files.flash.c_str(),
                           files.hdd.c_str(), eeprom.c_str(), game->path, scale);

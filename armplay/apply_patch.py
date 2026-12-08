@@ -164,3 +164,12 @@ if (ours / 'armplay' / 'libretro').exists():
          '}\n'
          '#endif\n\n'
          'static jboolean dispatch_snapshot(JNIEnv *env, jstring jname, SnapOpType type)\n')
+
+# 8. Where xemu keeps its own files (shader caches and the like): the port asks SDL, which needs the app's Java side, which isn't
+#    there in a core (it crashed on the first frame, in the Vulkan renderer's setup). ArmPlay's xemu folder instead.
+edit(f'{CPP}/xemu_settings_android.cc',
+     'const char *xemu_settings_get_base_path(void)\n{\n    static const char *base_path = NULL;\n',
+     'extern "C" const char *armplay_base_path __attribute__((weak));\n'
+     'const char *xemu_settings_get_base_path(void)\n{\n'
+     '    if (&armplay_base_path && armplay_base_path) return armplay_base_path;\n'
+     '    static const char *base_path = NULL;\n')

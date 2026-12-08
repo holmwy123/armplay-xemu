@@ -5,6 +5,9 @@
 #include "qemu/osdep.h"
 #include "xemu-settings.h"
 
+/* xemu's own folder for its caches, ending in "/" (see apply_patch.py, part 8); set by the core */
+const char *armplay_base_path = 0;
+
 void armplay_xemu_settings(const char *toml, const char *mcpx, const char *flash, const char *hdd,
                            const char *eeprom, const char *dvd, int surface_scale)
 {
