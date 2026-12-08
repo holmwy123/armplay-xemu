@@ -721,12 +721,19 @@ RETRO_API bool retro_load_game(const retro_game_info *game) {
     WriteStatus("loading: starting QEMU");
     running = true;
     qemu_thread = std::thread([] {
-        static char arg0[] = "xemu";
-        static char *argv[] = {arg0, nullptr};
+        // the processor settings the port's app passes (its "TCG tuning": several threads, a 256 MB code cache; 128 MB on a 4 GB phone)
+        static char arg0[] = "xemu", arg1[] = "-accel";
+        static char arg2[64];
+        {
+            const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
+            const unsigned long long mem = (pages > 0 && page > 0) ? (unsigned long long)pages * (unsigned long long)page : 0;
+            std::snprintf(arg2, sizeof(arg2), "tcg,thread=multi,tb-size=%d", mem && mem <= 4ULL * 1024 * 1024 * 1024 ? 128 : 256);
+        }
+        static char *argv[] = {arg0, arg1, arg2, nullptr};
         pthread_setname_np(pthread_self(), "xemu main");
         qemu_thread_naming(true);          // (QEMU's own threads by name, "CPU 0/TCG" and so on: they all said "GLThread")
         xemu_android_set_qemu_thread_finished(false);
-        qemu_init(1, argv);
+        qemu_init(3, argv);
         InstallCrashHandler();          // (again: QEMU may have put its own in; it runs after ours)
         WriteStatus("running: QEMU set up");
         const int rc = qemu_main ? qemu_main() : 1;

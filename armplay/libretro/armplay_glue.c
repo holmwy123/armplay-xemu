@@ -6,6 +6,10 @@
 #include "xemu-settings.h"
 #include "hw/core/cpu.h"
 
+void xemu_set_fp_safe(bool enable);
+void xemu_set_submit_frames(int count);
+void xemu_set_tier1_threshold(int value);
+
 /* xemu's own folder for its caches, ending in "/" (see apply_patch.py, part 8); set by the core */
 const char *armplay_base_path = 0;
 
@@ -26,6 +30,21 @@ void armplay_xemu_settings(const char *toml, const char *mcpx, const char *flash
     g_config.general.skip_boot_anim = true;
     g_config.display.renderer = CONFIG_DISPLAY_RENDERER_VULKAN;
     g_config.display.quality.surface_scale = surface_scale < 1 ? 1 : surface_scale;
+    /* The settings the port's own app writes for every game (its WriteConfigToml and the switches it sets at start): without
+     * them some came from xemu's defaults instead, and Halo's menu flickered here while it was clean in the app */
+    g_config.display.filtering = CONFIG_DISPLAY_FILTERING_NEAREST;
+    g_config.display.window.vsync = false;
+    g_config.perf.unlock_framerate = true;
+    g_config.perf.fp_jit = true;
+    g_config.perf.cache_shaders = true;
+    g_config.audio.use_dsp = false;
+    g_config.audio.use_dsp_jit = true;
+    xemu_set_fp_safe(true);
+    /* GPU frames in flight: the app's choice by the phone's memory (2, or 1 on a 4 GB phone); xemu's own default is 3 */
+    long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
+    unsigned long long mem = (pages > 0 && page > 0) ? (unsigned long long)pages * (unsigned long long)page : 0;
+    xemu_set_submit_frames(mem && mem <= 4ULL * 1024 * 1024 * 1024 ? 1 : 2);
+    xemu_set_tier1_threshold(64);
 }
 
 void armplay_xemu_settings_save(void)
