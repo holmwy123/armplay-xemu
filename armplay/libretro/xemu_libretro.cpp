@@ -22,6 +22,10 @@
 #include <android/log.h>
 #include <android/native_window.h>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/prctl.h>
+#include <unwind.h>
 #include <media/NdkImage.h>
 #include <media/NdkImageReader.h>
 #include <unistd.h>
@@ -113,6 +117,84 @@ void WriteStatus(const char *note = nullptr) {
     if (!status_note.empty()) std::fprintf(f, "%s\n", status_note.c_str());
     if (note) std::fprintf(f, "%s\n", note);
     std::fclose(f);
+}
+
+// ---------------------------------------------------------------- a crash: where it was, into <xemu>/crash.txt for ArmPlay's Party log
+
+char crash_path[512];
+struct sigaction old_actions[NSIG];
+std::atomic<bool> crash_written{false};
+
+struct UnwindState { int n; int fd; };
+_Unwind_Reason_Code UnwindOne(struct _Unwind_Context *ctx, void *arg) {
+    auto *st = static_cast<UnwindState *>(arg);
+    const uintptr_t pc = _Unwind_GetIP(ctx);
+    if (!pc || st->n >= 28) return _URC_END_OF_STACK;
+    Dl_info info{};
+    char line[400];
+    if (dladdr(reinterpret_cast<void *>(pc), &info) && info.dli_fname) {
+        const char *lib = std::strrchr(info.dli_fname, '/'); lib = lib ? lib + 1 : info.dli_fname;
+        std::snprintf(line, sizeof(line), "  #%02d %s+0x%lx %s\n", st->n, lib, (unsigned long)(pc - (uintptr_t)info.dli_fbase),
+                      info.dli_sname ? info.dli_sname : "");
+    } else {
+        std::snprintf(line, sizeof(line), "  #%02d %p\n", st->n, (void *)pc);
+    }
+    write(st->fd, line, std::strlen(line));
+    st->n++;
+    return _URC_NO_REASON;
+}
+
+void Where(int fd, const char *what, uintptr_t pc) {
+    Dl_info info{};
+    char line[400];
+    if (pc && dladdr(reinterpret_cast<void *>(pc), &info) && info.dli_fname) {
+        const char *lib = std::strrchr(info.dli_fname, '/'); lib = lib ? lib + 1 : info.dli_fname;
+        std::snprintf(line, sizeof(line), "%s %s+0x%lx %s\n", what, lib, (unsigned long)(pc - (uintptr_t)info.dli_fbase), info.dli_sname ? info.dli_sname : "");
+    } else {
+        std::snprintf(line, sizeof(line), "%s %p\n", what, (void *)pc);
+    }
+    write(fd, line, std::strlen(line));
+}
+
+void CrashHandler(int sig, siginfo_t *si, void *ucv) {
+    if (!crash_written.exchange(true) && crash_path[0]) {
+        const int fd = open(crash_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
+            char name[32] = {};
+            prctl(PR_GET_NAME, name);
+            char line[200];
+            std::snprintf(line, sizeof(line), "crash: signal %d (code %d), address %p, thread %s\n", sig, si ? si->si_code : 0,
+                          si ? si->si_addr : nullptr, name);
+            write(fd, line, std::strlen(line));
+#if defined(__aarch64__)
+            if (auto *uc = static_cast<ucontext_t *>(ucv)) {
+                Where(fd, "at", uc->uc_mcontext.pc);
+                Where(fd, "called from", uc->uc_mcontext.regs[30]);
+            }
+#endif
+            UnwindState st{0, fd};
+            _Unwind_Backtrace(UnwindOne, &st);
+            close(fd);
+        }
+    }
+    // then what was there before (QEMU's own handler, or Android's crash report)
+    const struct sigaction &old = old_actions[sig];
+    if ((old.sa_flags & SA_SIGINFO) && old.sa_sigaction) { old.sa_sigaction(sig, si, ucv); return; }
+    if (old.sa_handler != SIG_IGN && old.sa_handler != SIG_DFL && old.sa_handler) { old.sa_handler(sig); return; }
+    sigaction(sig, &old, nullptr);          // the default: the fault happens again and ends the process as before
+}
+
+void InstallCrashHandler() {
+    for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGABRT, SIGFPE}) {
+        struct sigaction cur{};
+        sigaction(sig, nullptr, &cur);
+        if ((cur.sa_flags & SA_SIGINFO) && cur.sa_sigaction == CrashHandler) continue;
+        struct sigaction sa{};
+        sa.sa_sigaction = CrashHandler;
+        sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+        sigemptyset(&sa.sa_mask);
+        sigaction(sig, &sa, &old_actions[sig]);
+    }
 }
 
 // ---------------------------------------------------------------- GLES: the newest frame from the image reader
@@ -365,12 +447,15 @@ RETRO_API void retro_init() {
     std::error_code ec;
     std::filesystem::create_directories(xemu_dir, ec);
     status_path = (std::filesystem::path(xemu_dir) / "armplay.txt").string();
+    std::snprintf(crash_path, sizeof(crash_path), "%s/crash.txt", xemu_dir.c_str());
 }
 
 RETRO_API void retro_deinit() {}
 
 RETRO_API bool retro_load_game(const retro_game_info *game) {
     if (!game || !game->path) return false;
+    InstallCrashHandler();
+    WriteStatus("loading: looking for the Xbox files");
     const XboxFiles files = FindFiles();
     if (files.mcpx.empty() || files.flash.empty() || files.hdd.empty()) {
         WriteStatus(("missing in " + xemu_dir + ":" + (files.mcpx.empty() ? " MCPX boot ROM (512 bytes)" : "") +
@@ -395,6 +480,7 @@ RETRO_API bool retro_load_game(const retro_game_info *game) {
         return false;
     AImageReader_getWindow(reader, &window);
 
+    WriteStatus("loading: settings");
     const std::string eeprom = (std::filesystem::path(xemu_dir) / "eeprom.bin").string();
     armplay_xemu_settings((std::filesystem::path(xemu_dir) / "xemu.toml").string().c_str(), files.mcpx.c_str(), files.flash.c_str(),
                           files.hdd.c_str(), eeprom.c_str(), game->path, scale);
@@ -402,13 +488,17 @@ RETRO_API bool retro_load_game(const retro_game_info *game) {
     status_note = "files: " + files.mcpx + " | " + files.flash + " | " + files.hdd;
 
     // The same order as the port's app: the display first, then QEMU on its own thread, then the display loop on another
+    WriteStatus("loading: display");
     xemu_android_display_preinit();
+    WriteStatus("loading: starting QEMU");
     running = true;
     qemu_thread = std::thread([] {
         static char arg0[] = "xemu";
         static char *argv[] = {arg0, nullptr};
         xemu_android_set_qemu_thread_finished(false);
         qemu_init(1, argv);
+        InstallCrashHandler();          // (again: QEMU may have put its own in; it runs after ours)
+        WriteStatus("running: QEMU set up");
         const int rc = qemu_main ? qemu_main() : 1;
         ALOG("qemu_main returned %d", rc);
         xemu_android_set_qemu_thread_finished(true);
