@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <sys/system_properties.h>
 #include <sys/syscall.h>
 #include <pthread.h>
 #include <dirent.h>
@@ -209,6 +210,12 @@ void WriteStatus(const char *note = nullptr) {
     std::fprintf(f, "%s, paused %d\n", widescreen ? "widescreen" : "4:3", paused ? 1 : 0);
     if (!status_note.empty()) std::fprintf(f, "%s\n", status_note.c_str());
     if (note) std::fprintf(f, "%s\n", note);
+    if (FILE *pf = std::fopen((xemu_dir + "/props.txt").c_str(), "r")) {          // the test switches in use (ArmPlay's game menu)
+        std::string all; char line[256];
+        while (std::fgets(line, sizeof(line), pf)) { std::string l(line); while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back(); if (!l.empty()) all += " " + l; }
+        std::fclose(pf);
+        if (!all.empty()) std::fprintf(f, "test switches:%s\n", all.c_str());
+    }
     // this process's threads: name, state (R running, S sleeping, D waiting on the system) and CPU time so far, the busiest first
     {
         struct T { std::string name; char st; long ticks; };
@@ -875,4 +882,41 @@ extern "C" int __android_log_print(int prio, const char *tag, const char *fmt, .
     const int r = __android_log_vprint(prio, tag, fmt, ap);
     va_end(ap);
     return r;
+}
+
+// xemu's switches that the port reads from Android system properties ("debug.xemu.…", set with adb): here they can come from
+// <xemu>/props.txt too ("debug.xemu.tcg.fastmem=0", one a line; ArmPlay writes it from the game menu). This core's own
+// definition: the calls inside it come here first (-Bsymbolic)
+extern "C" int __system_property_get(const char *name, char *value) {
+    static std::mutex m;
+    static std::vector<std::pair<std::string, std::string>> props;
+    static int64_t read_at = -1;
+    {
+        std::lock_guard<std::mutex> lock(m);
+        if (read_at < 0 || NowMs() - read_at > 2000) {
+            read_at = NowMs();
+            props.clear();
+            if (FILE *f = std::fopen((xemu_dir + "/props.txt").c_str(), "r")) {
+                char line[256];
+                while (std::fgets(line, sizeof(line), f)) {
+                    std::string l(line);
+                    while (!l.empty() && (l.back() == '\n' || l.back() == '\r' || l.back() == ' ')) l.pop_back();
+                    const size_t eq = l.find('=');
+                    if (eq != std::string::npos && eq > 0) props.emplace_back(l.substr(0, eq), l.substr(eq + 1));
+                }
+                std::fclose(f);
+            }
+        }
+        if (name) for (const auto &kv : props) if (kv.first == name) {
+            const size_t n = std::min<size_t>(kv.second.size(), PROP_VALUE_MAX - 1);
+            std::memcpy(value, kv.second.data(), n);
+            value[n] = 0;
+            return int(n);
+        }
+    }
+    using Fn = int (*)(const char *, char *);
+    static Fn real = reinterpret_cast<Fn>(dlsym(RTLD_NEXT, "__system_property_get"));
+    if (real) return real(name, value);
+    if (value) value[0] = 0;
+    return 0;
 }
