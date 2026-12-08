@@ -84,6 +84,9 @@ jobs:
           $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip --strip-unneeded -o out/xemu_libretro_android.so "$so"
           $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm -D --defined-only out/xemu_libretro_android.so | grep " retro_run$"
           cd out && zip -9 ../xemu_libretro_android.so.zip *.so && cd ..
+          # the functions' names and addresses, so a crash report's offsets ("+0x31fb44") can be read
+          $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm -n -C --defined-only "$so" | grep -i " [tw] " | gzip -9 > symbols.txt.gz
+          $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf -n out/xemu_libretro_android.so | grep -i "build id" | tee build-id.txt
           mkdir src-changes && cp armplay-changes.diff xemu-commit.txt src-changes/ && cp -r armplay-xemu/armplay src-changes/
           (cd src-changes && zip -qr ../source-changes.zip .)
           echo "PUBLISH=1" >> $GITHUB_ENV
@@ -96,4 +99,4 @@ jobs:
           cd armplay-xemu
           notes="xemu (from izzy2lost's Android port, $(cut -c1-8 ../xemu-commit.txt)) built as a libretro core for ArmPlay (Android arm64). GPL-2.0-or-later; source-changes.zip has ArmPlay's changes and the commit they apply to."
           gh release delete armplay-latest --yes --cleanup-tag 2>/dev/null || true
-          gh release create armplay-latest ../xemu_libretro_android.so.zip ../source-changes.zip --title "ArmPlay xemu core" --notes "$notes"
+          gh release create armplay-latest ../xemu_libretro_android.so.zip ../source-changes.zip ../symbols.txt.gz ../build-id.txt --title "ArmPlay xemu core" --notes "$notes"
