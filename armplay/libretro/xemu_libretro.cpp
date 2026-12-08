@@ -315,7 +315,16 @@ void Where(int fd, const char *what, uintptr_t pc) {
 }
 
 void CrashHandler(int sig, siginfo_t *si, void *ucv) {
-    if (!crash_written.exchange(true) && crash_path[0]) {
+    // a fault in the Xbox's translated code (in no library) is xemu's fast memory at work, handled by its own handler next:
+    // not a crash (they were reported as crashes when leaving a game)
+    bool in_jit = false;
+#if defined(__aarch64__)
+    if ((sig == SIGSEGV || sig == SIGBUS) && ucv) {
+        Dl_info info{};
+        in_jit = !dladdr(reinterpret_cast<void *>(static_cast<ucontext_t *>(ucv)->uc_mcontext.pc), &info);
+    }
+#endif
+    if (!in_jit && !crash_written.exchange(true) && crash_path[0]) {
         const int fd = open(crash_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd >= 0) {
             char name[32] = {};
@@ -675,6 +684,29 @@ RETRO_API bool retro_load_game(const retro_game_info *game) {
         const std::string ddir = dp.parent_path().string() + "/", dname = dp.filename().string();
         custom_vulkan = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, nullptr, hook_dir.c_str(), ddir.c_str(), dname.c_str(), nullptr, nullptr);
         driver_note = custom_vulkan ? "driver: " + dname : "driver: " + dname + " didn't load, the phone's own";
+        // a driver that loads but can't start Vulkan on this phone (built for another Adreno, or a newer system) made xemu end
+        // at once: tried here first, and the phone's own is used instead
+        if (custom_vulkan) {
+            auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(custom_vulkan, "vkGetInstanceProcAddr"));
+            auto create = gipa ? reinterpret_cast<PFN_vkCreateInstance>(gipa(VK_NULL_HANDLE, "vkCreateInstance")) : nullptr;
+            VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+            app.apiVersion = VK_API_VERSION_1_1;
+            VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+            ci.pApplicationInfo = &app;
+            VkInstance inst = VK_NULL_HANDLE;
+            VkResult vr = create ? create(&ci, nullptr, &inst) : VK_ERROR_INITIALIZATION_FAILED;
+            uint32_t gpus = 0;
+            if (vr == VK_SUCCESS) {
+                auto enumerate = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(gipa(inst, "vkEnumeratePhysicalDevices"));
+                if (enumerate) enumerate(inst, &gpus, nullptr);
+                auto destroy = reinterpret_cast<PFN_vkDestroyInstance>(gipa(inst, "vkDestroyInstance"));
+                if (destroy) destroy(inst, nullptr);
+            }
+            if (vr != VK_SUCCESS || gpus == 0) {
+                custom_vulkan = nullptr;          // (left loaded: unloading a driver half way is worse)
+                driver_note = "driver: " + dname + " can't start Vulkan on this phone (" + std::to_string(int(vr)) + ", " + std::to_string(gpus) + " GPUs), the phone's own instead";
+            }
+        }
     }
     status_note += "\n" + driver_note;
     WriteStatus("loading: display");
